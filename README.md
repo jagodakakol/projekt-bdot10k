@@ -55,6 +55,19 @@ obiekt = { "klasa": "BUBD_A",
 Słownik według klas, bo mapę rysujemy klasa po klasie (w ustalonej kolejności), a panel warstw włącza całe klasy.
 Prostokąt otaczający jest liczony raz przy wczytaniu – na nim działają indeks i szybki test „czy obiekt jest w oknie”.
 
+## Rysowanie prostymi kolorami i przesuwanie mapy
+
+- Każda klasa ma stały kolor (np. budynki czerwone, lasy zielone, wody niebieskie); punkty to kółka, linie to linie,
+  a poligony to wypełnione wielokąty z ciemniejszym obrysem. Kolor i grubość zmienia się w panelu warstw.
+- Kolejność: obszary nakładające się na pokrycie terenu (gminy i inne jednostki administracyjne, tereny chronione,
+  kompleksy) leżą na samym spodzie jak tło, potem pozostałe poligony, granice obszarów tła dorysowane jeszcze raz na
+  wierzchu, linie i punkty. Bez tego wypełniona gmina zakryłaby całą resztę mapy.
+- Obiekt mniejszy niż piksel to kropka (jedna na piksel); w skali mniejszej niż 1:50 000 punkty też są kropkami;
+  przy rysowaniu pomijamy punkty linii bliższe niż 1 piksel od poprzedniego.
+- Przesuwanie: w trakcie przeciągania przesuwamy gotowy rysunek (`canvas.move`), a po puszczeniu myszy rysujemy cały widok.
+  Nie dorysowujemy samego brakującego paska, bo nowe obiekty dorysowane na końcu leżałyby nad wszystkim, co już jest
+  (np. las na budynkach), a kolejność rysowania musi zostać jak na mapie. Z indeksem całe rysowanie w 1:2 000 trwa ok. 0,1 s.
+
 ## Indeks przestrzenny (`indeks.py`)
 
 **Metoda: siatka regularna**, osobna dla każdej klasy. Obszar powiatu dzielimy na kwadraty 500 × 500 m.
@@ -180,7 +193,9 @@ Widoki wokół centrum Warszawy (X = 487 201, Y = 640 883).
 - Symbole SVG zamieniamy na wielokąty i linie (własny odczyt ścieżek, krzywe Béziera próbkowane w 8 punktach); przy rysowaniu
   skala, obrót (np. wzdłuż linii) i punkt zaczepienia ze stylu.
 - Widoczność zależna od skali jak w QGIS: warstwa widoczna, gdy max_skala ≤ mianownik < min_skala; w panelu warstw klasy
-  nierysowane w danej skali są szare.
+  nierysowane w danej skali są szare. Dodatkowo, zgodnie z wymaganiami ćwiczenia, od skali 1:50 001 nie rysujemy znakami
+  budynków i budowli (BU) ani obiektów punktowych – style wtyczki chowają większość punktów od 1:10 001, ale budynki
+  pokazują aż do 1:250 000.
 - `tkinter` rysuje całymi pikselami i bez wygładzania, dlatego w jednym znaku szersza linia pod spodem (obwódka jezdni) jest zawsze
   o co najmniej 2 px szersza od węższej na wierzchu.
 

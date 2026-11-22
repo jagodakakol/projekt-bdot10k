@@ -27,6 +27,9 @@
 #          mimo że tkinter rysuje tylko całymi pikselami.
 # Krok D2: przycisk "Pomiar czasu" – te same widoki z indeksem i bez, tabela wyników i plik pomiary.txt;
 #          w indeks.py planowanie zapytania (przy dużym widoku szybciej przejrzeć wszystkie obiekty).
+# Krok E (zgodność z PDF): w prostych kolorach wszystkie poligony wypełnione (gminy, tereny chronione
+#          i kompleksy jako tło, ich granice na wierzchu); przy znakach umownych budynki i obiekty punktowe
+#          znikają od skali 1:50 001.
 
 import os
 import sys
@@ -68,7 +71,7 @@ KOLORY_KATEGORII = {
     "BU": "#d62728",   # budynki i budowle – czerwony
     "KU": "#ff7f0e",   # kompleksy użytkowania terenu – pomarańczowy
     "TC": "#2ca02c",   # tereny chronione – zielony
-    "AD": "#444444",   # podział administracyjny – ciemnoszary
+    "AD": "#a6a6a6",   # podział administracyjny – szary
     "OI": "#7f7f7f",   # inne obiekty – szary
     "RT": "#a0522d",   # rzeźba terenu – brązowy
 }
@@ -86,9 +89,10 @@ KOLORY_KLAS = {        # wyjątki w pokryciu terenu, żeby las był zielony, a w
     "OIPR_P": "#4f8f3a",   # drzewa, źródła (obiekty przyrodnicze)
     "OIPR_L": "#4f8f3a",   # rzędy drzew, linie oddziałowe w lesie
 }
-# obszary, które nakładają się na pokrycie terenu (gminy, rezerwaty, kompleksy) – tylko obrys,
-# żeby nie zakryły reszty mapy
-TYLKO_OBRYS = ["AD", "TC", "KU"]
+# obszary, które nakładają się na pokrycie terenu (gminy, rezerwaty, kompleksy). Też są wypełnione
+# (wymaganie z PDF: poligony jako wypełnione wielokąty z obrysem), ale leżą na samym spodzie, jak tło –
+# inaczej zakryłyby resztę mapy. Ich granice dorysowujemy jeszcze raz na wierzchu pokrycia terenu.
+OBSZARY_TLA = ["AD", "TC", "KU"]
 # kolejność kategorii przy rysowaniu prostymi kolorami (pokrycie terenu na samym dole)
 KOLEJNOSC_KATEGORII = ["PT", "KU", "TC", "AD", "RT", "SW", "SK", "SU", "BU", "OI"]
 
@@ -105,7 +109,7 @@ def ustawienia_domyslne(klasa):
     """Ustawienia warstwy (klasy) do rysowania prostymi kolorami. W kroku B2 będzie można je zmieniać."""
     kategoria = klasa[:2]
     kolor = KOLORY_KLAS.get(klasa, KOLORY_KATEGORII.get(kategoria, "#888888"))
-    wypelnij = klasa.endswith("_A") and kategoria not in TYLKO_OBRYS
+    wypelnij = klasa.endswith("_A")                 # każdy poligon jest wypełniony
     obrys = kolor
     if wypelnij or klasa.endswith("_P"):
         obrys = ciemniejszy(kolor)
@@ -113,13 +117,14 @@ def ustawienia_domyslne(klasa):
 
 
 def miejsce_w_kolejnosci(klasa):
-    """Klucz sortowania klas przy prostych kolorach: najpierw wypełnione poligony, potem obrysy,
-    linie i punkty, a w każdej grupie według kategorii. Python porównuje takie trójki po kolei."""
+    """Klucz sortowania klas przy prostych kolorach: najpierw obszary tła (gminy, rezerwaty, kompleksy),
+    potem pozostałe poligony, linie i punkty, a w każdej grupie według kategorii.
+    Python porównuje takie trójki po kolei."""
     if klasa.endswith("_P"):
         grupa = 3
     elif klasa.endswith("_L"):
         grupa = 2
-    elif warstwy[klasa]["wypelnij"]:
+    elif klasa[:2] in OBSZARY_TLA:
         grupa = 0
     else:
         grupa = 1
@@ -175,7 +180,7 @@ def wartosc_z_pola(obiekt, wzor, domyslna):
         return domyslna
 
 
-# --- PRZELICZANIE WSPÓŁRZĘDNYCH ---
+# PRZELICZANIE WSPÓŁRZĘDNYCH
 # Widok mapy opisują trzy liczby:
 #   skala  – ile pikseli przypada na 1 metr w terenie
 #   x0, y0 – współrzędne terenowe lewego górnego rogu okienka
@@ -221,7 +226,7 @@ def prostokaty_nachodza(a, b):
     return True
 
 
-# --- RYSOWANIE ---
+# RYSOWANIE 
 
 def lista_pikseli(wsp):
     """Zamienia współrzędne terenowe [x1, y1, x2, y2, ...] na płaską listę pikseli dla tkintera.
@@ -347,12 +352,38 @@ def rysuj_klase_prosto(klasa, ekran):
     return len(widoczne)
 
 
-def rysuj_prosto(ekran):
-    """Wariant podstawowy: każda warstwa jednym kolorem, w kolejności: poligony, obrysy, linie, punkty."""
-    narysowane = 0
+def rysuj_obrysy_tla(ekran):
+    """Granice obszarów tła (gmin, terenów chronionych, kompleksów) jeszcze raz, na wierzchu pokrycia terenu –
+    ich wypełnienie leży na spodzie mapy, więc bez tego granic nie byłoby widać."""
+    skala = widok["skala"]
     for klasa in kolejnosc_klas:
+        ust = warstwy[klasa]
+        if klasa[:2] not in OBSZARY_TLA or not klasa.endswith("_A") or not ust["widoczna"]:
+            continue
+        for obiekt in wybierz_widoczne(klasa, ekran):           # te same obiekty co przy wypełnieniu
+            p = obiekt["prostokat"]
+            if (p[2] - p[0]) * skala < 1 and (p[3] - p[1]) * skala < 1:
+                continue                                         # mniejszy niż piksel – jest już kropką
+            for pierscienie in obiekt["czesci"]:
+                for pierscien in pierscienie:
+                    piksele = lista_pikseli(pierscien)
+                    if len(piksele) >= 4:
+                        canvas.create_line(piksele, fill=ust["obrys"], width=ust["grubosc"])
+
+
+def rysuj_prosto(ekran):
+    """Wariant podstawowy: każda warstwa jednym kolorem, w kolejności: obszary tła (gminy, rezerwaty,
+    kompleksy), pozostałe poligony, granice obszarów tła, linie, punkty."""
+    narysowane = 0
+    granice_tla = False                           # czy granice obszarów tła są już dorysowane
+    for klasa in kolejnosc_klas:
+        if not granice_tla and not klasa.endswith("_A"):
+            rysuj_obrysy_tla(ekran)               # po ostatnim poligonie, przed liniami
+            granice_tla = True
         if warstwy[klasa]["widoczna"]:
             narysowane += rysuj_klase_prosto(klasa, ekran)
+    if not granice_tla:
+        rysuj_obrysy_tla(ekran)                   # powiat bez linii i punktów (w praktyce się nie zdarza)
     return narysowane
 
 
@@ -716,6 +747,12 @@ def kolor_glowny(warstwy_znaku):
     return "#000000"
 
 
+# Wymaganie z PDF: przy małych skalach wybrane warstwy, np. obiekty punktowe i budynki, są ukrywane.
+# Style wtyczki chowają większość punktów od 1:10 001, ale budynki pokazują aż do 1:250 000 – dlatego
+# dokładamy własny próg: od 1:50 001 nie rysujemy znakami żadnych budynków i budowli (BU) ani punktów (_P).
+PROG_MALEJ_SKALI = 50000
+
+
 def widoczna_w_skali(warstwa_mapy, skala_teraz):
     """Czy warstwa stylu jest widoczna przy tym mianowniku skali – ta sama zasada co w QGIS:
     widoczna, gdy max_skala <= mianownik < min_skala (brak wartości = bez ograniczenia).
@@ -725,6 +762,9 @@ def widoczna_w_skali(warstwa_mapy, skala_teraz):
         return False
     if warstwa_mapy.get("max_skala") is not None and skala_teraz < warstwa_mapy["max_skala"]:
         return False
+    klasa = warstwa_mapy["klasa"]
+    if skala_teraz > PROG_MALEJ_SKALI and (klasa[:2] == "BU" or klasa.endswith("_P")):
+        return False                              # nasz próg z wymagań (patrz PROG_MALEJ_SKALI)
     return True
 
 
@@ -898,7 +938,11 @@ def ciagniecie(event):
 
 def puszczenie(event):
     """Puszczenie przycisku: jeśli myszka prawie się nie ruszyła, to było kliknięcie – identyfikujemy obiekt;
-    jeśli była przeciągana – rysujemy mapę od nowa, żeby dorysować to, co wjechało na ekran."""
+    jeśli była przeciągana – rysujemy mapę od nowa, żeby dorysować to, co wjechało na ekran.
+    W trakcie przeciągania przesuwamy gotowy rysunek (canvas.move w ciagniecie), tak jak radzi PDF.
+    Po puszczeniu rysujemy cały widok, a nie tylko brakujący pasek: nowe obiekty dorysowane na końcu
+    leżałyby NAD wszystkim, co już jest (np. las na budynkach), a kolejność rysowania musi być jak na mapie
+    topograficznej. Z indeksem całe rysowanie i tak trwa ułamek sekundy (np. 0,1 s w skali 1:2 000)."""
     if pomiar_trwa["tak"]:
         return
     przesuniecie = abs(event.x - przeciaganie["start_x"]) + abs(event.y - przeciaganie["start_y"])
@@ -953,7 +997,7 @@ def zmiana_rozmiaru(event):
     rysuj()
 
 
-# --- POMIAR CZASU RYSOWANIA Z INDEKSEM I BEZ (do opisu projektu i na obronę) ---
+# POMIAR CZASU RYSOWANIA Z INDEKSEM I BEZ (do opisu projektu i na obronę)
 
 def ustaw_widok(srodek_x, srodek_y, mianownik):
     """Widok o środku (srodek_x, srodek_y) w terenie i skali 1:mianownik."""
@@ -1035,7 +1079,7 @@ def pomiar_czasu():
     pomiar_trwa["tak"] = True
     czekaj = tk.Toplevel(okno)
     czekaj.title("Pomiar czasu")
-    tk.Label(czekaj, text="Trwa pomiar czasu – proszę czekać i nie ruszać mapy…", padx=24, pady=14).pack()
+    tk.Label(czekaj, text="Czekaj, trwa pomiar czasu. Nie ruszaj mapy!", padx=24, pady=14).pack()
     czekaj.protocol("WM_DELETE_WINDOW", lambda: None)      # tego okienka nie da się zamknąć w trakcie pomiaru
     czekaj.update()
     # okienko na środek mapy: lewy górny róg mapy na ekranie + połowa mapy − połowa okienka
@@ -1101,7 +1145,7 @@ def pokaz_wyniki_pomiaru(tekst):
     pole.pack(fill="both", expand=True)
 
 
-# --- IDENTYFIKACJA OBIEKTU KLIKNIĘCIEM (wariant rozszerzony) ---
+# IDENTYFIKACJA OBIEKTU KLIKNIĘCIEM (wariant rozszerzony)
 
 zaznaczenie = {"obiekt": None}      # obiekt wskazany ostatnio kliknięciem (podświetlamy go na mapie)
 okno_info = {"okno": None, "tekst": None}
@@ -1111,8 +1155,7 @@ def trafiony(obiekt, x, y, tolerancja):
     """Czy kliknięcie w punkcie terenu (x, y) trafia w obiekt.
     punkt   – odległość od punktu nie większa niż tolerancja,
     linia   – odległość od łamanej (od najbliższego odcinka) nie większa niż tolerancja,
-    poligon – punkt w wielokącie (metoda półprostej) albo blisko brzegu; dla warstw rysowanych samym
-              obrysem (gminy, rezerwaty, kompleksy) tylko blisko brzegu – środek jest przecież pusty."""
+    poligon – punkt w wielokącie (metoda półprostej) albo blisko brzegu."""
     if obiekt["typ"] == "punkt":
         for px, py in obiekt["czesci"]:
             if math.sqrt((px - x) ** 2 + (py - y) ** 2) <= tolerancja:

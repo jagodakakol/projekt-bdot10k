@@ -54,3 +54,38 @@ cały powiat     1:172 083 |     327 377      0.113       2.884 |     327 377   
 
 sprawdzono – ile prostokątów otaczających porównano z widokiem; wybór – czas wyboru obiektów do narysowania; całość – czas całego rysowania (wybór + rysowanie).
 
+Pomiar czasu rysowania – 1417_GML: 166 908 obiektów, 66 klas
+2026-11-07 14:49 | Windows 11 | Python 3.14.0 | okno mapy 900×650 px | proste kolory
+Indeks: siatka 500 m: 47 276 niepustych komórek  265 005 wpisów. Każdy czas to najlepszy z 3 prób (po rozgrzewce, z indeksem i bez na zmianę).
+Widoki 1:50 000 – 1:2 000 wokół punktu X = 473554, Y = 654842 (PUWG 1992), najgęstsze miejsce powiatu.
+
+widok               skala |             z indeksem             |            bez indeksu             | wybór
+                          |  sprawdzono  wybór [s]  całość [s] |  sprawdzono  wybór [s]  całość [s] | szybciej
+cały powiat     1:231 522 |     166 908      0.049       1.200 |     166 908      0.183       5.628 |       4×
+1:50 000         1:50 000 |     137 958      0.152       2.193 |     166 908      0.167       2.406 |       1×
+1:10 000         1:10 000 |       8 972      0.028       0.627 |     166 908      0.149       0.690 |       5×
+1:2 000           1:2 000 |         749      0.004       0.246 |     166 908      0.172       0.471 |      41×
+
+sprawdzono – ile prostokątów otaczających porównano z widokiem; wybór – czas wyboru obiektów do narysowania; całość – czas całego rysowania (wybór + rysowanie).
+
+Uwaga (dopisane 22.11.2026): ten pomiar jest zakłócony i nie jest brany pod uwagę w README.md.
+Przy całym powiecie oba warianty sprawdzają te same 166 908 obiektów (planowanie zapytania przegląda wtedy
+całą klasę), więc wybór powinien trwać tyle samo – różnice 0,049 s / 0,183 s i 1,2 s / 5,6 s to zakłócenie,
+a nie efekt indeksu. Wszystkie czasy są 2–3× dłuższe niż w pomiarze z 6.11 (np. wybór bez indeksu 0,15–0,18 s
+zamiast ok. 0,07 s), czyli komputer był wtedy spowolniony (inne programy albo laptop na baterii).
+Wiarygodny pomiar w prostych kolorach dla tego samego miejsca: 2026-11-06 23:31 (na początku pliku).
+
+Pomiar czasu rysowania – 1417_GML: 166 908 obiektów, 66 klas
+2026-11-10 12:37 | Windows 11 | Python 3.14.0 | okno mapy 903×657 px | znaki umowne GUGiK
+Indeks: siatka 500 m: 47 276 niepustych komórek  265 005 wpisów. Każdy czas to najlepszy z 3 prób (po rozgrzewce, z indeksem i bez na zmianę).
+Widoki 1:50 000 – 1:2 000 wokół punktu X = 472708, Y = 660204 (PUWG 1992), środek bieżącego widoku.
+
+widok               skala |             z indeksem             |            bez indeksu             | wybór
+                          |  sprawdzono  wybór [s]  całość [s] |  sprawdzono  wybór [s]  całość [s] | szybciej
+cały powiat     1:229 055 |     130 183      0.060       1.318 |     130 183      0.065       1.335 |       1×
+1:50 000         1:50 000 |      82 457      0.057       1.624 |     130 338      0.054       1.583 |       1×
+1:10 000         1:10 000 |       1 743      0.004       0.238 |     165 735      0.064       0.322 |      16×
+1:2 000           1:2 000 |         818      0.002       0.116 |     165 735      0.065       0.202 |      31×
+
+sprawdzono – ile prostokątów otaczających porównano z widokiem; wybór – czas wyboru obiektów do narysowania; całość – czas całego rysowania (wybór + rysowanie).
+

@@ -89,3 +89,17 @@ cały powiat     1:229 055 |     130 183      0.060       1.318 |     130 183   
 
 sprawdzono – ile prostokątów otaczających porównano z widokiem; wybór – czas wyboru obiektów do narysowania; całość – czas całego rysowania (wybór + rysowanie).
 
+Pomiar czasu rysowania – 1417_GML: 166 908 obiektów, 66 klas
+2026-11-23 15:16 | Windows 11 | Python 3.14.0 | okno mapy 903×657 px | znaki umowne GUGiK
+Indeks: siatka 500 m: 47 276 niepustych komórek  265 005 wpisów. Każdy czas to najlepszy z 3 prób (po rozgrzewce, z indeksem i bez na zmianę).
+Widoki 1:50 000 – 1:2 000 wokół punktu X = 477532, Y = 657084 (PUWG 1992), środek bieżącego widoku.
+
+widok               skala |             z indeksem             |            bez indeksu             | wybór
+                          |  sprawdzono  wybór [s]  całość [s] |  sprawdzono  wybór [s]  całość [s] | szybciej
+cały powiat     1:229 055 |      66 855      0.016       0.562 |      66 855      0.018       0.572 |       1×
+1:50 000         1:50 000 |     124 773      0.031       1.024 |     130 338      0.033       1.041 |       1×
+1:10 000         1:10 000 |       2 575      0.004       0.188 |     165 735      0.048       0.232 |      11×
+1:2 000           1:2 000 |         568      0.002       0.125 |     165 735      0.095       0.262 |      44×
+
+sprawdzono – ile prostokątów otaczających porównano z widokiem; wybór – czas wyboru obiektów do narysowania; całość – czas całego rysowania (wybór + rysowanie).
+

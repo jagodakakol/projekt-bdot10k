@@ -23,6 +23,7 @@ własny indeks przestrzenny i własne algorytmy geometryczne.
 | `indeks.py` | indeks przestrzenny – siatka regularna z planowaniem zapytania |
 | `geometria.py` | algorytmy geometrii obliczeniowej (lista niżej) |
 | `qml_na_json.py` | zamiana stylów QGIS wtyczki GUGiK (`.qml`) na nasz czytelny plik `znaki/znaki.json` |
+| `wyrazenia.py` | nasz interpreter wyrażeń QGIS – treść napisów i filtry ze stylów wtyczki |
 | `mapa.py` | okno programu: rysowanie, nawigacja, panel warstw, identyfikacja, pomiar czasu |
 | `pomiary.txt` | wyniki przycisku „Pomiar czasu” (kolejne pomiary są dopisywane na końcu) |
 
@@ -179,6 +180,11 @@ Widoki wokół centrum Warszawy (X = 487 201, Y = 640 883).
 | `odcinki_kreskowania` | bagna, tereny podmokłe | obrót wielokąta o kąt kresek, cięcie poziomymi prostymi, obrót z powrotem |
 | `srodek_ciezkosci` | znak w środku obszaru | wzory Gaussa (shoelace), dziury odejmowane z wagą pola |
 | `punkt_na_powierzchni` | znak, który musi leżeć w obszarze | środek najdłuższego odcinka poziomej prostej w połowie wysokości (jak GEOS) |
+| `polacz_linie` | nazwa ulicy raz na całej ulicy | odcinki stykające się końcami sklejane w łamane; sąsiad z słownika "punkt końcowy → odcinki" w stałym czasie |
+| `przytnij_odcinek`, `przytnij_lamana` | napis na widocznym kawałku linii | algorytm Lianga–Barsky'ego: odcinek P(t) = P1 + t·(P2 − P1), każda krawędź okna obcina przedział t |
+| `przytnij_wielokat` | napis w widocznej części obszaru (jezioro, kompleks) | algorytm Sutherlanda–Hodgmana: obcinanie wielokąta kolejno 4 półpłaszczyznami okna |
+| `prostokaty_obrocone_nachodza` | napisy nie nachodzą na siebie | twierdzenie o osi rozdzielającej (SAT): rzuty na 4 kierunki prostopadłe do boków |
+| `odchylenie_od_cieciwy` | czy prosty napis zmieści się na zakręcie | największa odległość wierzchołków fragmentu łamanej od cięciwy |
 
 ## Znaki umowne (`qml_na_json.py` → `znaki/znaki.json`)
 
@@ -199,9 +205,45 @@ Widoki wokół centrum Warszawy (X = 487 201, Y = 640 883).
 - `tkinter` rysuje całymi pikselami i bez wygładzania, dlatego w jednym znaku szersza linia pod spodem (obwódka jezdni) jest zawsze
   o co najmniej 2 px szersza od węższej na wierzchu.
 
-**Uproszczenia:** nie rysujemy napisów ze stylów (poza nazwami miejscowości), 21 złożonych wyrażeń (if/CASE) dostaje stałą
-wartość, łuki w 8 symbolach SVG są przybliżone odcinkami, a obiekty BDOT10k nie mają atrybutu kąta – znaki obracają się tam,
-gdzie każe styl, czyli wzdłuż linii.
+**Uproszczenia:** 21 złożonych wyrażeń (if/CASE) w grubościach i przesunięciach linii dostaje stałą wartość, łuki w 8 symbolach
+SVG są przybliżone odcinkami, a obiekty BDOT10k nie mają atrybutu kąta – znaki obracają się tam, gdzie każe styl, czyli wzdłuż linii.
+
+## Napisy (etykiety)
+
+Przy znakach umownych program rysuje napisy ze stylów wtyczki (22 rodzaje): nazwy ulic, numery dróg wojewódzkich i krajowych
+(na tabliczce), nazwy placów, miast, części miast, wsi i części wsi, rzek, kanałów i zbiorników, opisy punktów wysokościowych,
+kopców, skarp i poziomic, skróty na budynkach („gar.”, „szk.”), nazwy szkół, kompleksów sportowych, komunikacyjnych
+i zabytkowych oraz litery na przewodach rurowych. Przełącznik „Napisy” u góry je wyłącza.
+
+- **Treść napisu to wyrażenie QGIS**, np. dla ulic
+  `CASE WHEN regexp_match("ulicaCecha",'most') THEN '' WHEN length(concat("ulicaNazwa2","ulicaNazwa1"))*9 < length($geometry) THEN trim(concat(...)) END`.
+  Nie przepisujemy go ręcznie: `wyrazenia.py` dzieli je na tokeny, parserem zstępującym (każdy poziom pierwszeństwa działań
+  to osobna funkcja) zamienia na drzewo i to drzewo `qml_na_json.py` zapisuje w `znaki.json` (sekcja `"napisy"`).
+  Program mapy liczy wartość drzewa dla obiektu (CASE, if, upper, concat, wordwrap, round, regexp_match, length, $length,
+  porównania, IN, IS NULL; brak wartości działa jak NULL w QGIS). Tak samo zapisujemy filtry z listy warstw wtyczki.
+- Z każdego stylu bierzemy: czcionkę, jej wielkość (w mm mapy 1:10 000, jak wszystkie znaki), kolor, obwódkę (białą „aureolę”),
+  tło (tabliczka numeru drogi), sposób rozmieszczenia, odstęp, powtarzanie wzdłuż linii, priorytet i zakres skal.
+- **Rozmieszczenie:** przy punkcie – kolejno 8 miejsc wokół punktu (prawo-góra, lewo-góra…), pierwsze wolne;
+  w obszarze – w środku ciężkości albo w „punkcie na powierzchni” **widocznej części** obszaru (przycięcie do okna
+  algorytmem Sutherlanda–Hodgmana); wzdłuż linii – na widocznym kawałku linii (przycięcie Liangiem–Barskym), obrócony
+  zgodnie z kierunkiem linii, nigdy do góry nogami, tam gdzie linia jest na tyle prosta, że napis się mieści (odchylenie od cięciwy).
+- **Łączenie linii:** jezdnia w BDOT10k to wiele krótkich odcinków między skrzyżowaniami. Odcinki z tą samą nazwą łączymy
+  w całe ulice (`polacz_linie`), więc nazwa pojawia się raz na ulicy, a nie na każdym odcinku.
+- **Bez nakładania:** napisy stawiamy od najważniejszych (priorytet ze stylu); napis, który nachodziłby na postawiony wcześniej,
+  pomijamy (test SAT dla obróconych prostokątów, kandydaci z siatki komórek 64 × 64 px – ta sama idea co indeks mapy).
+  Styl może kazać pokazać napis zawsze (nazwy miast, szkół).
+- Napis mniejszy niż 4 px nie jest rysowany – dlatego przy oddalaniu napisy znikają jak na mapie (wielkość w mm mapy).
+- Pomiary czasu w tabelach wyżej są sprzed dodania napisów; przełącznikiem „Napisy” można porównać czas z napisami i bez.
+
+**Różnice względem wtyczki** (wypisuje je `qml_na_json.py`):
+- w stylach są wartości z innej wersji danych niż te z Geoportalu (schemat 2021): filtr części miast `'czescMiasta'`
+  (w danych `'część miasta'`), place `'Plac'` (w danych `'pl.'`), ronda `'Rondo'` (w danych `'rondo'`) – poprawiamy je;
+- filtr `cechaGeometrii != 'sztuczny łącznik'` w QGIS odrzuciłby też rzeki bez tego atrybutu (porównanie z NULL),
+  a chodzi o „wszystko oprócz łączników”, więc liczymy go jako `cechaGeometrii is null or cechaGeometrii != ...`;
+- warunek „9 m na literę < długość odcinka” w nazwach ulic sprawdzamy dokładniej: szerokość napisu w pikselach
+  porównujemy z długością całej połączonej ulicy na ekranie;
+- style nazw wsi i części wsi mają we wtyczce napisy wyłączone – dajemy im własny, podobny styl (Arial, biała obwódka);
+- napisy „po krzywej” piszemy prosto wzdłuż linii (wybieramy miejsce, gdzie linia jest prawie prosta).
 
 ## Źródła
 

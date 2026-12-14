@@ -318,3 +318,203 @@ def punkt_na_powierzchni(pierscienie):
         pole, x, y = srodek_ciezkosci(pierscienie)
         return x, y
     return (najdluzszy[0] + najdluzszy[1]) / 2, y
+
+
+# --- NAPISY: łączenie linii, przycinanie do okna, nakładanie się napisów ---
+
+def polacz_linie(lamane, dokladnosc=0.01):
+    """Łączy łamane, które stykają się końcami, w dłuższe łamane (np. odcinki jednej ulicy między
+    skrzyżowaniami – w BDOT10k każdy odcinek jezdni to osobny obiekt). Tak robi QGIS przy "merge lines":
+    dzięki temu nazwa ulicy pojawia się raz na całej ulicy, a nie na każdym krótkim odcinku.
+    Końce porównujemy po zaokrągleniu do `dokladnosc` metrów. W słowniku "koniec -> łamane" każdy
+    sąsiad jest znajdowany w stałym czasie, więc całość jest liniowa względem liczby odcinków.
+    Wejście i wynik: listy płaskich list [x1, y1, x2, y2, ...]."""
+    def klucz(x, y):
+        return (round(x / dokladnosc), round(y / dokladnosc))
+
+    przy_koncu = {}                       # punkt końcowy -> numery łamanych, które się w nim kończą
+    for i, wsp in enumerate(lamane):
+        for k in (klucz(wsp[0], wsp[1]), klucz(wsp[-2], wsp[-1])):
+            przy_koncu.setdefault(k, []).append(i)
+    uzyte = [False] * len(lamane)
+
+    def nastepna(punkt):
+        """Nieużyta łamana zaczynająca się albo kończąca w punkcie (albo None)."""
+        for j in przy_koncu.get(punkt, []):
+            if not uzyte[j]:
+                return j
+        return None
+
+    wynik = []
+    for i in range(len(lamane)):
+        if uzyte[i]:
+            continue
+        uzyte[i] = True
+        wsp = list(lamane[i])
+        for strona in ("koniec", "poczatek"):  # doklejamy kolejne łamane z obu stron
+            while True:
+                if strona == "koniec":
+                    punkt = klucz(wsp[-2], wsp[-1])
+                else:
+                    punkt = klucz(wsp[0], wsp[1])
+                j = nastepna(punkt)
+                if j is None:
+                    break
+                uzyte[j] = True
+                inna = list(lamane[j])
+                if klucz(inna[0], inna[1]) != punkt:          # odwracamy, żeby zaczynała się w punkcie styku
+                    odwrocona = []
+                    for k in range(len(inna) - 2, -1, -2):
+                        odwrocona.append(inna[k])
+                        odwrocona.append(inna[k + 1])
+                    inna = odwrocona
+                if strona == "koniec":
+                    wsp = wsp + inna[2:]
+                else:                                          # doklejamy przed początkiem: odwracamy inna
+                    odwrocona = []
+                    for k in range(len(inna) - 2, -1, -2):
+                        odwrocona.append(inna[k])
+                        odwrocona.append(inna[k + 1])
+                    wsp = odwrocona[:-2] + wsp
+        wynik.append(wsp)
+    return wynik
+
+
+def przytnij_odcinek(x1, y1, x2, y2, okno):
+    """Algorytm Lianga–Barsky'ego: część odcinka leżąca w prostokącie okno = (x_min, y_min, x_max, y_max).
+    Odcinek zapisujemy parametrycznie P(t) = P1 + t·(P2 − P1), t od 0 do 1. Każda z 4 krawędzi okna
+    obcina przedział t z jednej strony. Zwraca (t0, t1) albo None, gdy odcinek jest poza oknem."""
+    dx = x2 - x1
+    dy = y2 - y1
+    t0 = 0.0
+    t1 = 1.0
+    for p, q in ((-dx, x1 - okno[0]), (dx, okno[2] - x1), (-dy, y1 - okno[1]), (dy, okno[3] - y1)):
+        if p == 0:
+            if q < 0:
+                return None                # odcinek równoległy do krawędzi i całkiem poza nią
+            continue
+        t = q / p
+        if p < 0:
+            t0 = max(t0, t)                # wchodzimy do okna
+        else:
+            t1 = min(t1, t)                # wychodzimy z okna
+        if t0 > t1:
+            return None
+    return t0, t1
+
+
+def przytnij_lamana(wsp, okno):
+    """Łamana przycięta do prostokąta – lista kawałków leżących w środku (łamana może wiele razy
+    wchodzić do okna i z niego wychodzić). Każdy odcinek przycinamy algorytmem Lianga–Barsky'ego."""
+    kawalki = []
+    biezacy = []
+    for i in range(0, len(wsp) - 2, 2):
+        x1, y1, x2, y2 = wsp[i], wsp[i + 1], wsp[i + 2], wsp[i + 3]
+        wynik = przytnij_odcinek(x1, y1, x2, y2, okno)
+        if wynik is None:
+            if len(biezacy) >= 4:
+                kawalki.append(biezacy)
+            biezacy = []
+            continue
+        t0, t1 = wynik
+        ax = x1 + t0 * (x2 - x1)
+        ay = y1 + t0 * (y2 - y1)
+        bx = x1 + t1 * (x2 - x1)
+        by = y1 + t1 * (y2 - y1)
+        if len(biezacy) == 0 or t0 > 0:      # początek nowego kawałka (odcinek wszedł do okna)
+            if len(biezacy) >= 4:
+                kawalki.append(biezacy)
+            biezacy = [ax, ay]
+        biezacy.append(bx)
+        biezacy.append(by)
+        if t1 < 1:                           # odcinek wyszedł z okna – kawałek się kończy
+            kawalki.append(biezacy)
+            biezacy = []
+    if len(biezacy) >= 4:
+        kawalki.append(biezacy)
+    return kawalki
+
+
+def przytnij_wielokat(wsp, okno):
+    """Algorytm Sutherlanda–Hodgmana: wielokąt (pierścień [x1, y1, ..., x1, y1]) przycięty do prostokąta.
+    Wielokąt obcinamy kolejno czterema półpłaszczyznami (lewo, prawo, dół, góra): idziemy po krawędziach
+    i zostawiamy wierzchołki po wewnętrznej stronie oraz punkty przecięcia krawędzi z prostą obcinającą.
+    Dla wielokątów wklęsłych mogą zostać zdegenerowane krawędzie wzdłuż brzegu okna – do wyznaczenia
+    miejsca na napis to nie przeszkadza. Zwraca pierścień (pusty, gdy wielokąt jest poza oknem)."""
+    punkty = [(wsp[i], wsp[i + 1]) for i in range(0, len(wsp) - 2, 2)]   # bez powtórzonego ostatniego
+    # półpłaszczyzny: (oś, wartość graniczna, czy punkt ma być >= granicy)
+    for os_, granica, wieksze in ((0, okno[0], True), (0, okno[2], False), (1, okno[1], True), (1, okno[3], False)):
+        if len(punkty) == 0:
+            break
+        nowe = []
+        for k in range(len(punkty)):
+            a = punkty[k - 1]                     # poprzedni wierzchołek (dla k = 0 – ostatni)
+            b = punkty[k]
+            a_w = (a[os_] >= granica) if wieksze else (a[os_] <= granica)
+            b_w = (b[os_] >= granica) if wieksze else (b[os_] <= granica)
+            if a_w != b_w:                        # krawędź przecina prostą obcinającą
+                t = (granica - a[os_]) / (b[os_] - a[os_])
+                nowe.append((a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])))
+            if b_w:
+                nowe.append(b)
+        punkty = nowe
+    wynik = []
+    for x, y in punkty:
+        wynik.append(x)
+        wynik.append(y)
+    if len(wynik) >= 6:
+        wynik.append(wynik[0])
+        wynik.append(wynik[1])
+        return wynik
+    return []
+
+
+def prostokaty_obrocone_nachodza(a, b):
+    """Czy dwa prostokąty (dowolnie obrócone, np. napisy wzdłuż ulic) nachodzą na siebie.
+    Twierdzenie o osi rozdzielającej (SAT): dwa wielokąty wypukłe są rozłączne wtedy i tylko wtedy, gdy
+    istnieje prosta, na którą ich rzuty się nie nakładają; wystarczy sprawdzić kierunki prostopadłe do boków
+    (dla dwóch prostokątów – 4 kierunki). a, b – listy 4 wierzchołków [(x, y), ...] po kolei."""
+    for wielokat in (a, b):
+        for k in range(2):                       # prostokąt ma tylko 2 różne kierunki boków
+            x1, y1 = wielokat[k]
+            x2, y2 = wielokat[k + 1]
+            nx = -(y2 - y1)                      # kierunek prostopadły do boku
+            ny = x2 - x1
+            rzut_a = [px * nx + py * ny for px, py in a]     # iloczyn skalarny = rzut na ten kierunek
+            rzut_b = [px * nx + py * ny for px, py in b]
+            if max(rzut_a) < min(rzut_b) or max(rzut_b) < min(rzut_a):
+                return False                     # znaleźliśmy oś rozdzielającą
+    return True
+
+
+def punkt_na_lamanej(wsp, odleglosc):
+    """Punkt łamanej [x1, y1, ...] w podanej odległości od jej początku (wzdłuż łamanej)."""
+    for i in range(0, len(wsp) - 2, 2):
+        dlugosc = math.hypot(wsp[i + 2] - wsp[i], wsp[i + 3] - wsp[i + 1])
+        if odleglosc <= dlugosc and dlugosc > 0:
+            t = odleglosc / dlugosc
+            return wsp[i] + t * (wsp[i + 2] - wsp[i]), wsp[i + 1] + t * (wsp[i + 3] - wsp[i + 1])
+        odleglosc -= dlugosc
+    return wsp[-2], wsp[-1]
+
+
+def dlugosc_lamanej(wsp):
+    suma = 0.0
+    for i in range(0, len(wsp) - 2, 2):
+        suma += math.hypot(wsp[i + 2] - wsp[i], wsp[i + 3] - wsp[i + 1])
+    return suma
+
+
+def odchylenie_od_cieciwy(wsp, od, do):
+    """Jak bardzo łamana odchyla się od prostej (cięciwy) między punktami w odległościach od i do wzdłuż niej –
+    największa odległość wierzchołka z tego fragmentu od cięciwy. Mówi, czy napis pisany prosto zmieści się
+    na zakręcie linii."""
+    ax, ay = punkt_na_lamanej(wsp, od)
+    bx, by = punkt_na_lamanej(wsp, do)
+    najwieksze = 0.0
+    przebyta = 0.0
+    for i in range(0, len(wsp) - 2, 2):
+        przebyta += math.hypot(wsp[i + 2] - wsp[i], wsp[i + 3] - wsp[i + 1])
+        if od < przebyta < do:
+            najwieksze = max(najwieksze, odleglosc_od_odcinka(wsp[i + 2], wsp[i + 3], ax, ay, bx, by))
+    return najwieksze

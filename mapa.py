@@ -30,6 +30,9 @@
 # Krok E (zgodność z PDF): w prostych kolorach wszystkie poligony wypełnione (gminy, tereny chronione
 #          i kompleksy jako tło, ich granice na wierzchu); przy znakach umownych budynki i obiekty punktowe
 #          znikają od skali 1:50 001.
+# Krok F: napisy ze stylów wtyczki (nazwy ulic, rzek, kanałów, zbiorników, miejscowości, szkół i kompleksów,
+#          numery dróg, opisy wysokości, skróty budynków). Treść to wyrażenia QGIS liczone przez wyrazenia.py;
+#          odcinki ulic łączone w całe ulice, napisy obrócone wzdłuż linii, bez nakładania się na siebie.
 
 import os
 import sys
@@ -38,12 +41,14 @@ import time
 import json
 import platform
 import tkinter as tk
+import tkinter.font as tkfont
 from tkinter import filedialog
 from tkinter import colorchooser
 
 import gml          # nasz plik gml.py – wczytywanie danych
 import indeks       # nasz plik indeks.py – indeks przestrzenny (siatka regularna)
 import geometria    # nasz plik geometria.py – punkt w wielokącie, odległość od odcinka
+import wyrazenia    # nasz plik wyrazenia.py – treść napisów liczona z wyrażeń QGIS ze stylów wtyczki
 
 # --- USTAWIENIA ---
 
@@ -812,8 +817,9 @@ def rysuj_znakami(ekran, skala_teraz):
 
 
 def rysuj_nazwy_miejscowosci(ekran, skala_teraz):
-    """Nazwy miejscowości (klasa OT_ADMS_P) – tylko w skalach większych niż 1:60 000,
-    bo przy całym powiecie 250 napisów zlałoby się w jedną plamę."""
+    """Nazwy miejscowości (klasa OT_ADMS_P) w prostych kolorach – tylko w skalach większych niż 1:60 000,
+    bo przy całym powiecie 250 napisów zlałoby się w jedną plamę. Przy znakach umownych napisy (także nazwy
+    miejscowości) rysuje rysuj_napisy według stylów wtyczki."""
     if "ADMS_P" not in dane or skala_teraz > 60000:
         return
     klasy_w_skali.add("ADMS_P")
@@ -825,6 +831,317 @@ def rysuj_nazwy_miejscowosci(ekran, skala_teraz):
             x, y = obiekt["czesci"][0]
             x_ekr, y_ekr = teren_na_ekran(x, y)
             canvas.create_text(x_ekr, y_ekr - 10, text=nazwa, font=("Arial", 10, "bold"))
+
+
+# --- NAPISY ZE STYLÓW WTYCZKI (krok F) ---
+# Plik znaki.json ma listę "napisy": dla każdej warstwy napisów klasa, filtr, treść (drzewo wyrażenia QGIS,
+# liczone przez wyrazenia.py), czcionka i jej wielkość w mm mapy, obwódka, sposób rozmieszczenia i zakres skal.
+# Rysujemy je na samym wierzchu, po wszystkich znakach. Kolejność: od najważniejszych (priorytet ze stylu),
+# a każdy napis, który nachodziłby na już postawiony, pomijamy – chyba że styl każe pokazać go zawsze.
+
+MIN_PIKSELI_NAPISU = 4          # napis mniejszy niż tyle pikseli byłby nieczytelny – nie rysujemy go
+MAX_PIKSELI_NAPISU = 200        # przy ogromnym przybliżeniu (1:100) napis zasłoniłby cały ekran – też nie rysujemy
+
+czcionki = {}                   # (rodzina, piksele, pogrubienie, kursywa) -> (opis dla tkintera, obiekt Font)
+wymiary_tekstow = {}            # (czcionka, tekst) -> (szerokość, wysokość) w pikselach
+teksty_napisow = {}             # (numer napisu, id obiektu) -> treść napisu (liczymy raz)
+zajete_miejsca = {}             # komórka ekranu -> rogi postawionych napisów (do sprawdzania nakładania)
+ROZMIAR_KOMORKI_NAPISOW = 64    # piksele
+
+
+def czcionka_napisu(napis, piksele):
+    """Czcionka tkintera dla napisu. Ujemny rozmiar to w tkinterze piksele (a nie punkty), dzięki temu
+    wielkość z mm mapy przeliczamy wprost na piksele, jak wszystkie inne znaki."""
+    klucz = (napis["czcionka"], piksele, napis["pogrubienie"], napis["kursywa"])
+    if klucz not in czcionki:
+        styl = ("bold " if napis["pogrubienie"] else "") + ("italic" if napis["kursywa"] else "")
+        opis = (napis["czcionka"], -piksele, styl.strip() or "normal")
+        font = tkfont.Font(root=okno, family=napis["czcionka"], size=-piksele,
+                           weight="bold" if napis["pogrubienie"] else "normal",
+                           slant="italic" if napis["kursywa"] else "roman")
+        czcionki[klucz] = (opis, font, klucz)
+    return czcionki[klucz]
+
+
+def wymiary_tekstu(tekst, czcionka):
+    """Szerokość i wysokość napisu w pikselach (napis może mieć kilka wierszy)."""
+    klucz = (czcionka[2], tekst)
+    if klucz not in wymiary_tekstow:
+        if len(wymiary_tekstow) > 100000:
+            wymiary_tekstow.clear()                        # żeby przy długim przeglądaniu pamięć nie rosła bez końca
+        wiersze = tekst.split("\n")
+        szerokosc = max(czcionka[1].measure(w) for w in wiersze)
+        wysokosc = czcionka[1].metrics("linespace") * len(wiersze)
+        wymiary_tekstow[klucz] = (szerokosc, wysokosc)
+    return wymiary_tekstow[klucz]
+
+
+def tresc_napisu(napis, obiekt):
+    """Treść napisu dla obiektu albo None (obiekt nie pasuje do filtra albo wyrażenie daje pusty napis).
+    Wyrażenie liczymy raz na obiekt – przy następnym rysowaniu bierzemy wynik ze słownika."""
+    klucz = (napis["nr"], id(obiekt))
+    if klucz not in teksty_napisow:
+        tekst = None
+        cel = obiekt
+        if napis["laczenie_linii"] and obiekt["typ"] == "linia":
+            # Styl nazw ulic pokazuje nazwę tylko wtedy, gdy zmieści się na linii: 9 m na literę < length($geometry).
+            # W BDOT10k ulica to wiele krótkich odcinków między skrzyżowaniami, a odcinki z tą samą nazwą i tak
+            # łączymy w całą ulicę (patrz rysuj_napisy). Dlatego ten warunek sprawdzamy dokładniej przy stawianiu
+            # napisu: mierzymy szerokość napisu w pikselach i długość całej ulicy na ekranie (napis_wzdluz_linii).
+            cel = {"typ": "linia", "czesci": obiekt["czesci"], "atrybuty": obiekt["atrybuty"], "dlugosc": float("inf")}
+        if ((napis["filtr"] is None or wyrazenia.prawda(wyrazenia.oblicz(napis["filtr"], cel))) and
+                ("filtr_reguly" not in napis or wyrazenia.prawda(wyrazenia.oblicz(napis["filtr_reguly"], cel)))):
+            tekst = wyrazenia.tekst_napisu(napis["tresc"], cel, napis.get("miejsca_po_przecinku"))
+            if tekst is not None and napis["wielkie_litery"]:
+                tekst = tekst.upper()
+        teksty_napisow[klucz] = tekst
+    return teksty_napisow[klucz]
+
+
+def rogi_napisu(cx, cy, kat, szerokosc, wysokosc, margines=1.0):
+    """Cztery rogi prostokąta napisu o środku (cx, cy), obróconego o kat stopni (przeciwnie do ruchu wskazówek
+    zegara, jak w tkinterze). u – kierunek tekstu, g – "do góry" napisu (oś y ekranu rośnie w dół)."""
+    a = math.radians(kat)
+    ux, uy = math.cos(a), -math.sin(a)
+    gx, gy = -math.sin(a), -math.cos(a)
+    pw = szerokosc / 2 + margines
+    ph = wysokosc / 2 + margines
+    return [(cx - ux * pw + gx * ph, cy - uy * pw + gy * ph), (cx + ux * pw + gx * ph, cy + uy * pw + gy * ph),
+            (cx + ux * pw - gx * ph, cy + uy * pw - gy * ph), (cx - ux * pw - gx * ph, cy - uy * pw - gy * ph)]
+
+
+def komorki_rogow(rogi):
+    """Komórki siatki ekranu (64 × 64 px), na które nachodzi prostokąt otaczający rogi – ta sama idea co indeks
+    przestrzenny mapy: nowy napis porównujemy tylko z napisami z tych samych komórek, a nie ze wszystkimi."""
+    xs = [p[0] for p in rogi]
+    ys = [p[1] for p in rogi]
+    r = ROZMIAR_KOMORKI_NAPISOW
+    for k in range(int(min(xs) // r), int(max(xs) // r) + 1):
+        for w in range(int(min(ys) // r), int(max(ys) // r) + 1):
+            yield (k, w)
+
+
+def miejsce_wolne(rogi):
+    """Czy napis o tych rogach nie nachodzi na żaden postawiony wcześniej (twierdzenie o osi rozdzielającej)."""
+    sprawdzone = set()
+    for komorka in komorki_rogow(rogi):
+        for inne in zajete_miejsca.get(komorka, []):
+            if id(inne) in sprawdzone:
+                continue
+            sprawdzone.add(id(inne))
+            if geometria.prostokaty_obrocone_nachodza(rogi, inne):
+                return False
+    return True
+
+
+def zajmij_miejsce(rogi):
+    for komorka in komorki_rogow(rogi):
+        zajete_miejsca.setdefault(komorka, []).append(rogi)
+
+
+def postaw_napis(tekst, cx, cy, kat, napis, czcionka, szerokosc, wysokosc):
+    """Stawia napis, jeśli jest miejsce (albo styl każe pokazać go zawsze). Zwraca True, gdy postawiony.
+    Obwódka (biała "aureola" wokół liter, żeby napis był czytelny na mapie): tkinter jej nie ma, więc rysujemy
+    tekst kilka razy w kolorze obwódki, przesunięty o jej grubość w 8 kierunkach, a na końcu właściwy tekst."""
+    rogi = rogi_napisu(cx, cy, kat, szerokosc, wysokosc)
+    if not napis["zawsze"] and not miejsce_wolne(rogi):
+        return False
+    zajmij_miejsce(rogi)
+    tlo = napis.get("tlo")
+    if tlo is not None:                                   # tabliczka pod napisem (np. numer drogi)
+        m = mm_na_piksele(tlo["margines"])
+        ramka = rogi_napisu(cx, cy, kat, szerokosc, wysokosc, margines=m)
+        punkty = [w for p in ramka for w in p]
+        canvas.create_polygon(punkty, fill=tlo["kolor"], outline=tlo["kontur"],
+                              width=max(1, mm_na_piksele(tlo["grubosc_konturu"])))
+    obwodka = napis.get("obwodka")
+    if obwodka is not None:
+        r = min(3, max(1, round(mm_na_piksele(obwodka["grubosc"]))))
+        for dx, dy in ((r, 0), (-r, 0), (0, r), (0, -r), (r, r), (r, -r), (-r, r), (-r, -r)):
+            canvas.create_text(cx + dx, cy + dy, text=tekst, font=czcionka[0], fill=obwodka["kolor"],
+                               angle=kat, justify="center")
+    canvas.create_text(cx, cy, text=tekst, font=czcionka[0], fill=napis["kolor"], angle=kat, justify="center")
+    return True
+
+
+def czytelny_kat(dx, dy):
+    """Kąt napisu (w stopniach, przeciwnie do ruchu wskazówek zegara) dla kierunku (dx, dy) na ekranie,
+    obrócony tak, żeby napis nie był do góry nogami: wynik zawsze w przedziale (−90°, 90°]."""
+    kat = math.degrees(math.atan2(-dy, dx))
+    if kat > 90:
+        kat -= 180
+    elif kat <= -90:
+        kat += 180
+    return kat
+
+
+def napis_wzdluz_linii(kawalki, tekst, napis, czcionka, szerokosc, wysokosc):
+    """Napis wzdłuż linii (ulica, rzeka): na najdłuższym widocznym kawałku, w miejscu, gdzie linia jest
+    na tyle prosta, że napis pisany prosto się na niej mieści (sprawdzamy odchylenie linii od cięciwy).
+    Najpierw próbujemy środek linii, potem miejsca bliżej końców. Styl może kazać pisać nad linią albo pod nią
+    i powtarzać napis co pewien odstęp (długie rzeki). Zwraca liczbę postawionych napisów."""
+    odstep = mm_na_piksele(napis["odleglosc"])
+    powtarzaj = mm_na_piksele(napis["powtarzaj_co"])
+    tolerancja = max(2.0, wysokosc * 0.35)
+    postawione = 0
+    for wsp in sorted(kawalki, key=geometria.dlugosc_lamanej, reverse=True):
+        dlugosc = geometria.dlugosc_lamanej(wsp)
+        if dlugosc < szerokosc + 4:
+            break                                          # napis nie mieści się na linii (kolejne są krótsze)
+        if powtarzaj > szerokosc and dlugosc > powtarzaj:
+            miejsca = []
+            s = powtarzaj / 2
+            while s < dlugosc:
+                miejsca.append([s])
+                s += powtarzaj
+        else:
+            miejsca = [[dlugosc * 0.5, dlugosc * 0.35, dlugosc * 0.65, dlugosc * 0.2, dlugosc * 0.8]]
+        for proby in miejsca:                              # przy powtarzaniu: każde miejsce osobno
+            for s in proby:
+                s = min(max(s, szerokosc / 2 + 1), dlugosc - szerokosc / 2 - 1)
+                if geometria.odchylenie_od_cieciwy(wsp, s - szerokosc / 2, s + szerokosc / 2) > tolerancja:
+                    continue                               # za ostry zakręt na prosty napis
+                ax, ay = geometria.punkt_na_lamanej(wsp, s - szerokosc / 2)
+                bx, by = geometria.punkt_na_lamanej(wsp, s + szerokosc / 2)
+                kat = czytelny_kat(bx - ax, by - ay)
+                gx = -math.sin(math.radians(kat))          # kierunek "do góry" napisu
+                gy = -math.cos(math.radians(kat))
+                postawiony = False
+                for strona in napis["wzgledem_linii"]:
+                    przesuniecie = {"na": 0.0, "nad": wysokosc / 2 + odstep, "pod": -(wysokosc / 2 + odstep)}[strona]
+                    cx = (ax + bx) / 2 + gx * przesuniecie
+                    cy = (ay + by) / 2 + gy * przesuniecie
+                    if postaw_napis(tekst, cx, cy, kat, napis, czcionka, szerokosc, wysokosc):
+                        postawiony = True
+                        break
+                if postawiony:
+                    postawione += 1
+                    break
+        if postawione > 0 and powtarzaj == 0:
+            break                                          # bez powtarzania – jeden napis na linię
+    return postawione
+
+
+def napis_przy_punkcie(x, y, tekst, napis, czcionka, szerokosc, wysokosc, obszar=False):
+    """Napis przy punkcie albo w środku obszaru. "wokol_punktu": kolejno próbujemy 8 miejsc wokół punktu
+    (prawo-góra, lewo-góra, prawo-dół...), jak kartograf; "na_punkcie" i środek obszaru: napis wyśrodkowany,
+    przesunięty według "ćwiartki" i przesunięcia ze stylu."""
+    if napis["rozmieszczenie"] == "wokol_punktu" and not obszar:
+        r = mm_na_piksele(napis["odleglosc"]) + 3
+        for sx, sy in ((1, -1), (-1, -1), (1, 1), (-1, 1), (1, 0), (-1, 0), (0, -1), (0, 1)):
+            cx = x + sx * (r + szerokosc / 2)
+            cy = y + sy * (r + wysokosc / 2)
+            if postaw_napis(tekst, cx, cy, 0.0, napis, czcionka, szerokosc, wysokosc):
+                return 1
+        return 0
+    kolumna = napis["cwiartka"] % 3 - 1                     # -1 lewo, 0 środek, 1 prawo
+    wiersz = napis["cwiartka"] // 3 - 1                     # -1 góra, 0 środek, 1 dół
+    cx = x + kolumna * szerokosc / 2 + mm_na_piksele(napis["przesuniecie"][0])
+    cy = y + wiersz * wysokosc / 2 + mm_na_piksele(napis["przesuniecie"][1])
+    return 1 if postaw_napis(tekst, cx, cy, 0.0, napis, czcionka, szerokosc, wysokosc) else 0
+
+
+def miejsce_w_obszarze(obiekt, okno_px, na_powierzchni):
+    """Punkt na napis w obszarze: liczymy go dla WIDOCZNEJ części obszaru (przyciętej do okna algorytmem
+    Sutherlanda–Hodgmana), bo środek wielkiego jeziora czy kompleksu może leżeć daleko poza ekranem.
+    Dla obiektu wieloczęściowego bierzemy największą widoczną część. Zwraca (x, y) w pikselach albo None."""
+    najlepszy = None
+    for pierscienie in obiekt["czesci"]:
+        obwod = geometria.przytnij_wielokat(lista_pikseli(pierscienie[0]), okno_px)
+        if len(obwod) < 8:
+            continue                                       # ta część jest poza oknem
+        przyciete = [obwod]
+        for dziura in pierscienie[1:]:
+            piksele = geometria.przytnij_wielokat(lista_pikseli(dziura), okno_px)
+            if len(piksele) >= 8:
+                przyciete.append(piksele)
+        pole, x, y = geometria.srodek_ciezkosci(przyciete)
+        if na_powierzchni or not geometria.punkt_w_wielokacie(x, y, przyciete):
+            x, y = geometria.punkt_na_powierzchni(przyciete)   # środek ciężkości poza obszarem (np. litera C)
+        if najlepszy is None or pole > najlepszy[0]:
+            najlepszy = (pole, x, y)
+    if najlepszy is None:
+        return None
+    return najlepszy[1], najlepszy[2]
+
+
+def napis_widoczny_w_skali(napis, skala_teraz):
+    if napis["min_skala"] is not None and skala_teraz >= napis["min_skala"]:
+        return False
+    if napis["max_skala"] is not None and skala_teraz < napis["max_skala"]:
+        return False
+    return True
+
+
+def rysuj_napisy(ekran, skala_teraz):
+    """Wszystkie napisy ze stylów wtyczki. Zwraca liczbę postawionych napisów."""
+    zajete_miejsca.clear()
+    if znaki is None or not pokaz_napisy.get():
+        return 0
+    okno_px = (0, 0, SZEROKOSC, WYSOKOSC)
+    postawione = 0
+    for napis in napisy_wedlug_priorytetu:
+        klasa = napis["klasa"]
+        if klasa not in dane or not napis_widoczny_w_skali(napis, skala_teraz):
+            continue
+        piksele = round(mm_na_piksele(napis["rozmiar"]))
+        if piksele < MIN_PIKSELI_NAPISU or piksele > MAX_PIKSELI_NAPISU:
+            continue                                       # w tej skali napis byłby nieczytelny
+        klasy_w_skali.add(klasa)
+        if not warstwy[klasa]["widoczna"]:
+            continue
+        czcionka = czcionka_napisu(napis, piksele)
+        if napis["laczenie_linii"]:
+            grupy = {}                                     # treść napisu -> łamane z tą treścią
+        for obiekt in wybierz_widoczne(klasa, ekran):
+            tekst = tresc_napisu(napis, obiekt)
+            if tekst is None:
+                continue
+            if obiekt["typ"] == "linia" and napis["laczenie_linii"]:
+                grupy.setdefault(tekst, []).extend(obiekt["czesci"])
+                continue
+            szerokosc, wysokosc = wymiary_tekstu(tekst, czcionka)
+            if obiekt["typ"] == "linia":
+                kawalki = []
+                for wsp in obiekt["czesci"]:
+                    kawalki.extend(geometria.przytnij_lamana(lista_pikseli(wsp), okno_px))
+                if napis["rozmieszczenie"] == "wzdluz_linii":
+                    postawione += napis_wzdluz_linii(kawalki, tekst, napis, czcionka, szerokosc, wysokosc)
+                elif len(kawalki) > 0:                     # napis poziomo nad środkiem linii (np. opis skarpy)
+                    wsp = max(kawalki, key=geometria.dlugosc_lamanej)
+                    x, y = geometria.punkt_na_lamanej(wsp, geometria.dlugosc_lamanej(wsp) / 2)
+                    y -= wysokosc / 2 + mm_na_piksele(napis["odleglosc"])
+                    postawione += 1 if postaw_napis(tekst, x, y, 0.0, napis, czcionka, szerokosc, wysokosc) else 0
+            elif obiekt["typ"] == "poligon":
+                miejsce = miejsce_w_obszarze(obiekt, okno_px,
+                                             napis["punkt_na_powierzchni"] or napis["rozmieszczenie"] == "poziomo")
+                if miejsce is not None:
+                    postawione += napis_przy_punkcie(miejsce[0], miejsce[1], tekst, napis, czcionka,
+                                                     szerokosc, wysokosc, obszar=True)
+            else:
+                for x, y in obiekt["czesci"]:
+                    x_ekr, y_ekr = teren_na_ekran(x, y)
+                    if 0 <= x_ekr <= SZEROKOSC and 0 <= y_ekr <= WYSOKOSC:
+                        postawione += napis_przy_punkcie(x_ekr, y_ekr, tekst, napis, czcionka, szerokosc, wysokosc)
+        if napis["laczenie_linii"]:
+            # odcinki z tą samą nazwą (np. jednej ulicy) łączymy w całe linie i dopiero na nich stawiamy napis
+            for tekst, lamane in grupy.items():
+                szerokosc, wysokosc = wymiary_tekstu(tekst, czcionka)
+                for linia in geometria.polacz_linie(lamane):
+                    kawalki = geometria.przytnij_lamana(lista_pikseli(linia), okno_px)
+                    postawione += napis_wzdluz_linii(kawalki, tekst, napis, czcionka, szerokosc, wysokosc)
+    return postawione
+
+
+def przygotuj_napisy():
+    """Raz po wczytaniu znaki.json: numerujemy napisy i układamy je od najważniejszych
+    (wyższy priorytet ze stylu, a przy równym – kolejność warstw napisów we wtyczce)."""
+    if znaki is None:
+        return []
+    lista = znaki.get("napisy", [])
+    for nr, napis in enumerate(lista):
+        napis["nr"] = nr
+    return sorted(lista, key=lambda n: (-n["priorytet"], n["kolejnosc"]))
 
 
 def widoczny_prostokat():
@@ -850,11 +1167,13 @@ def rysuj():
     skala_teraz = skala_mapy()
     if znaki is not None:
         przelicznik["piksele_na_mm"] = canvas.winfo_fpixels("1m") * znaki["skala_odniesienia"] / skala_teraz
+    napisow = 0
     if znaki_umowne.get() and znaki is not None:
         narysowane = rysuj_znakami(ekran, skala_teraz)
+        napisow = rysuj_napisy(ekran, skala_teraz)        # napisy ze stylów wtyczki, na samym wierzchu
     else:
         narysowane = rysuj_prosto(ekran)
-    rysuj_nazwy_miejscowosci(ekran, skala_teraz)
+        rysuj_nazwy_miejscowosci(ekran, skala_teraz)      # w prostych kolorach – same nazwy miejscowości
     rysuj_zaznaczenie()
     czas = time.perf_counter() - start
     statystyka["narysowane"] = narysowane
@@ -869,7 +1188,10 @@ def rysuj():
         sposob = "bez indeksu"
     tekst = (f"{sposob}: sprawdzono {statystyka['sprawdzone']:,} obiektów ({statystyka['czas_wyboru']:.3f} s),"
              f" narysowano {narysowane:,} obiektów w {czas:.2f} s")
-    pasek_rysowania.config(text=tekst.replace(",", " "))
+    tekst = tekst.replace(",", " ")                 # spacja jako separator tysięcy (166 908)
+    if znaki_umowne.get() and znaki is not None and pokaz_napisy.get():
+        tekst = tekst + f", napisów: {liczba(napisow)}"
+    pasek_rysowania.config(text=tekst)
 
 
 # --- NAWIGACJA ---
@@ -1443,6 +1765,7 @@ def otworz_dane(sciezka):
     kolejnosc_klas = sorted(dane, key=miejsce_w_kolejnosci)
     zasieg = nowy_zasieg
     zaznaczenie["obiekt"] = None
+    teksty_napisow.clear()                        # treści napisów liczymy od nowa dla nowych obiektów
     zbuduj_panel_warstw()
     okno.title("BDOT10k – " + os.path.basename(sciezka.rstrip("/\\")))
     opis_danych["nazwa"] = os.path.basename(sciezka.rstrip("/\\"))
@@ -1479,7 +1802,9 @@ znaki = wczytaj_plik_znakow()
 if znaki is None:
     print("Brak pliku znaki/znaki.json – uruchom qml_na_json.py; na razie działają tylko proste kolory")
 else:
-    print(f"Znaki umowne: {len(znaki['warstwy'])} warstw z pliku znaki.json")
+    print(f"Znaki umowne: {len(znaki['warstwy'])} warstw i {len(znaki.get('napisy', []))} rodzajów napisów "
+          f"z pliku znaki.json")
+napisy_wedlug_priorytetu = przygotuj_napisy()
 
 # okienko: u góry przyciski, w środku mapa, na dole pasek ze współrzędnymi i czasem rysowania
 okno = tk.Tk()
@@ -1495,8 +1820,12 @@ tk.Button(przyciski, text="Oddal −", command=oddal).pack(side="left", padx=2, 
 znaki_umowne = tk.BooleanVar(value=False)
 przelacznik_znakow = tk.Checkbutton(przyciski, text="Znaki umowne GUGiK", variable=znaki_umowne, command=rysuj)
 przelacznik_znakow.pack(side="left", padx=12)
+pokaz_napisy = tk.BooleanVar(value=True)
+przelacznik_napisow = tk.Checkbutton(przyciski, text="Napisy", variable=pokaz_napisy, command=rysuj)
+przelacznik_napisow.pack(side="left", padx=(0, 12))
 if znaki is None:
     przelacznik_znakow.config(state="disabled")       # bez znaki.json nie ma czego włączać
+    przelacznik_napisow.config(state="disabled")
 uzyj_indeksu = tk.BooleanVar(value=True)
 tk.Checkbutton(przyciski, text="Indeks przestrzenny", variable=uzyj_indeksu,
                command=rysuj).pack(side="left")

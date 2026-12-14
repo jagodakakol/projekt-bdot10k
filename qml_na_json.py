@@ -6,7 +6,8 @@
 #
 # Skąd co bierzemy (folder znaki, pliki z repozytorium wtyczki BDOT10k_GML_SHP, licencja GPL-3.0):
 #   layer_specs.py – lista warstw wtyczki: która klasa, który plik stylu, jaki filtr, w jakiej kolejności
-#   *.qml          – style: kod obiektu (kodKarto10k) -> znak umowny złożony z warstw
+#   *.qml          – style: kod obiektu (kodKarto10k) -> znak umowny złożony z warstw,
+#                    a w sekcji <labeling> – napisy (treść to wyrażenie QGIS, czytane przez wyrazenia.py)
 # Wszystkie wielkości zapisujemy w MILIMETRACH MAPY w skali 1:10 000 (tak każe PDF):
 #   jednostka mapy (MapUnit) to metry w terenie, a 1 mm na mapie 1:10 000 = 10 m w terenie, więc mm = m / 10;
 #   jednostka MM w QGIS to już milimetry.
@@ -19,6 +20,8 @@ import math
 import os
 import re
 import xml.etree.ElementTree as ET
+
+import wyrazenia      # nasz interpreter wyrażeń QGIS (treść napisów i filtry)
 
 FOLDER_ZNAKOW = os.path.join(os.path.dirname(os.path.abspath(__file__)), "znaki")
 PLIK_WARSTW = os.path.join(FOLDER_ZNAKOW, "layer_specs.py")
@@ -38,20 +41,21 @@ def zapamietaj_brak(opis):
     nieobslugiwane[opis] = nieobslugiwane.get(opis, 0) + 1
 
 
-def wczytaj_liste_warstw():
+def wczytaj_liste_warstw(cel="main"):
     """Lista warstw wtyczki z pliku layer_specs.py. To plik Pythona, ale go NIE uruchamiamy:
     ast.literal_eval odczytuje z niego samą listę słowników (tylko dane, żadnego kodu).
-    We wtyczce lista idzie od warstwy na wierzchu do warstwy na spodzie – odwracamy ją,
-    bo my rysujemy od spodu. Bierzemy tylko warstwy mapy ("main"), bez napisów ("labels")."""
+    cel = "main" – warstwy mapy; we wtyczce lista idzie od warstwy na wierzchu do warstwy na spodzie,
+    więc ją odwracamy, bo my rysujemy od spodu. cel = "labels" – warstwy napisów (w kolejności wtyczki)."""
     tekst = open(PLIK_WARSTW, encoding="utf-8").read()
     for wezel in ast.parse(tekst).body:
         if isinstance(wezel, ast.Assign) and wezel.targets[0].id == "LAYER_SPECS":
             lista = ast.literal_eval(wezel.value)
             warstwy = []
             for pozycja in lista:
-                if pozycja["target"] == "main":
+                if pozycja["target"] == cel:
                     warstwy.append(pozycja)
-            warstwy.reverse()
+            if cel == "main":
+                warstwy.reverse()
             return warstwy
     return []
 
@@ -647,14 +651,250 @@ def przetworz_styl(pozycja):
             "znaki": znaki}
 
 
+# --- NAPISY (etykiety): nazwy ulic, rzek, miejscowości, opisy wysokości, skróty budynków... ---
+# W QGIS napisy są w sekcji <labeling> stylu. Treść napisu to wyrażenie QGIS – zamieniamy je naszym
+# interpreterem (wyrazenia.py) na drzewo zapisane w znaki.json; tak samo filtr z layer_specs.py.
+# Wielkości (czcionka, obwódka, odstępy) zapisujemy, jak wszystko, w mm mapy w skali 1:10 000.
+
+# rozmieszczenie napisu w QGIS (atrybut placement) -> nasza nazwa
+ROZMIESZCZENIE = {"0": "wokol_punktu",     # dookoła punktu / środka obszaru
+                  "1": "na_punkcie",       # dokładnie na punkcie / w środku obszaru
+                  "2": "wzdluz_linii",     # równolegle do linii
+                  "3": "wzdluz_linii",     # po krzywej – u nas prosto, ale wzdłuż linii (patrz mapa.py)
+                  "4": "poziomo",          # poziomo, w środku obszaru albo linii
+                  "6": "wokol_punktu",     # kartograficznie: kolejne miejsca wokół punktu
+                  "7": "wzdluz_linii"}
+
+# Poprawki do stylów wtyczki, bo wartości atrybutów w danych z Geoportalu (schemat 2021) są inne niż
+# w stylach (te same style służą też dla SHP). Bez nich napisy by się nie pokazały. Wypisujemy je na końcu.
+POPRAWKI_WARTOSCI = {
+    "'czescMiasta'": "'część miasta'",       # filtr nazw części miast; w danych: rodzaj = 'część miasta'
+    "'Plac')": "'^(pl\\.|[Pp]lac)')",        # nazwy placów: w danych placCecha = 'pl.' (tylko raz 'Plac')
+    "'Rondo')": "'^[Rr]ondo')",              # ronda: w danych 'rondo'
+}
+
+# Style wtyczki z WYŁĄCZONYMI napisami (pusty styl), którym dajemy własny napis, żeby nazwy wsi
+# nie zniknęły z mapy. Wzorujemy się na stylu "nazwy części miast" wtyczki (Arial, biała obwódka).
+WLASNE_NAPISY = {
+    "nazwy wsi [65].qml": {"tresc": "NAZWA", "rozmiar": 3.0, "pogrubienie": True},
+    "nazwy czesci wsi i kolonii i osad [65].qml": {"tresc": "NAZWA", "rozmiar": 2.2, "pogrubienie": False},
+}
+
+poprawki_uzyte = {}
+
+
+def popraw(tekst):
+    """Stosuje POPRAWKI_WARTOSCI do tekstu wyrażenia albo filtra."""
+    for stare, nowe in POPRAWKI_WARTOSCI.items():
+        if stare in tekst:
+            tekst = tekst.replace(stare, nowe)
+            poprawki_uzyte[f"{stare} -> {nowe}"] = poprawki_uzyte.get(f"{stare} -> {nowe}", 0) + 1
+    return tekst
+
+
+def tlumacz_pole_napisu(pola):
+    """Funkcja zamieniająca nazwę pola z wyrażenia na atrybut GML (dla parsera z wyrazenia.py).
+    Pola wirtualne stylu mają postać "kodKarto10k" albo "x_kodKarto10k" (nazwa w SHP) – bierzemy samą nazwę."""
+    def tlumacz(nazwa):
+        if nazwa in pola:
+            cel = pola[nazwa]
+            if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", cel):
+                return cel[2:] if cel.startswith("x_") else cel
+        if nazwa.isupper():
+            return nazwa.lower()
+        return nazwa
+    return tlumacz
+
+
+def filtr_bez_null(drzewo):
+    """W filtrach wtyczki jest np. cechaGeometrii != 'sztuczny łącznik'. W QGIS porównanie z brakiem wartości
+    daje NULL, czyli obiekt BEZ tego atrybutu (prawie każda rzeka) wypadłby z filtra. Wtyczce chodzi o "wszystko
+    oprócz sztucznych łączników", więc warunek pole != wartość zamieniamy na (pole is null or pole != wartość)."""
+    if not isinstance(drzewo, dict) or "f" not in drzewo:
+        return drzewo
+    argumenty = [filtr_bez_null(a) for a in drzewo["arg"]]
+    wynik = {"f": drzewo["f"], "arg": argumenty}
+    if drzewo["f"] == "!=" and isinstance(argumenty[0], dict) and "pole" in argumenty[0]:
+        return {"f": "or", "arg": [{"f": "is null", "arg": [argumenty[0]]}, wynik]}
+    return wynik
+
+
+def rozmiar_czcionki(ts):
+    """Wielkość czcionki ze stylu -> mm mapy 1:10 000 (punkt typograficzny = 0,3528 mm)."""
+    rozmiar = float(ts.get("fontSize", "10"))
+    jednostka = ts.get("fontSizeUnit", "Point")
+    if jednostka == "Point":
+        return round(rozmiar * 0.3528, 4)
+    if jednostka == "Pixel":
+        return round(rozmiar * 0.2646, 4)
+    return na_mm(rozmiar, jednostka)
+
+
+def zakres_skal(korzen, rendering, regula=None):
+    """Skale, w których napis jest widoczny: [max_skala, min_skala) jak przy warstwach mapy.
+    Ograniczenia są trzy: całej warstwy (minScale/maxScale), samych napisów (scaleMin/scaleMax w <rendering>)
+    i reguły (scalemindenom/scalemaxdenom) – bierzemy część wspólną."""
+    min_skala = None
+    max_skala = None
+    if korzen.get("hasScaleBasedVisibilityFlag") == "1":
+        if float(korzen.get("minScale", "0")) > 0:
+            min_skala = float(korzen.get("minScale"))
+        if float(korzen.get("maxScale", "0")) > 0:
+            max_skala = float(korzen.get("maxScale"))
+    granice = []
+    if rendering is not None and rendering.get("scaleVisibility") == "1":
+        granice.append((float(rendering.get("scaleMin", "0")), float(rendering.get("scaleMax", "0"))))
+    if regula is not None:
+        granice.append((float(regula.get("scalemaxdenom") or 0), float(regula.get("scalemindenom") or 0)))
+    for dolna, gorna in granice:
+        if gorna > 0 and (min_skala is None or gorna + 1 < min_skala):
+            min_skala = gorna + 1                       # widoczne do gorna włącznie
+        if dolna > 1 and (max_skala is None or dolna > max_skala):
+            max_skala = dolna
+    return min_skala, max_skala
+
+
+def ustawienia_napisu(settings, korzen, pola, regula=None):
+    """Jedne ustawienia napisu z QML (<settings>) -> słownik do znaki.json albo None (pusty napis)."""
+    ts = settings.find("text-style")
+    pl = settings.find("placement")
+    rd = settings.find("rendering")
+    fm = settings.find("text-format")
+    tresc = (ts.get("fieldName") or "").strip()
+    if tresc in ("", "''"):
+        return None                                     # np. styl budynków ma napisy z pustą treścią
+    if ts.get("isExpression") != "1":
+        tresc = '"' + tresc + '"'                       # zwykłe pole – zapisujemy jak wyrażenie
+    drzewo = wyrazenia.parsuj(popraw(tresc), tlumacz_pole_napisu(pola))
+    pogrubienie = ts.get("fontWeight", "50") not in ("50", "", None) or "Bold" in (ts.get("namedStyle") or "")
+    napis = {"tresc": drzewo,
+             "czcionka": ts.get("fontFamily", "Arial"),
+             "rozmiar": rozmiar_czcionki(ts),
+             "pogrubienie": pogrubienie,
+             "kursywa": ts.get("fontItalic") == "1" or "Italic" in (ts.get("namedStyle") or ""),
+             "kolor": kolor_qgis(ts.get("textColor", "0,0,0,255")),
+             "wielkie_litery": ts.get("capitalization") == "1",
+             "obwodka": None,
+             "tlo": None}
+    if fm is not None and fm.get("formatNumbers") == "1":
+        napis["miejsca_po_przecinku"] = int(fm.get("decimals", "0"))
+    bufor = ts.find("text-buffer")
+    if bufor is not None and bufor.get("bufferDraw") == "1":
+        napis["obwodka"] = {"kolor": kolor_qgis(bufor.get("bufferColor", "255,255,255,255")),
+                            "grubosc": na_mm(bufor.get("bufferSize", "1"), bufor.get("bufferSizeUnits"))}
+    tlo = ts.find("background")
+    if tlo is not None and tlo.get("shapeDraw") == "1":    # tabliczka pod napisem (numery dróg)
+        napis["tlo"] = {"kolor": kolor_qgis(tlo.get("shapeFillColor", "255,255,255,255")),
+                        "kontur": kolor_qgis(tlo.get("shapeBorderColor", "0,0,0,255")),
+                        "margines": na_mm(tlo.get("shapeSizeX", "0"), tlo.get("shapeSizeUnit")),
+                        "grubosc_konturu": na_mm(tlo.get("shapeBorderWidth", "0"), tlo.get("shapeBorderWidthUnit"))}
+    flagi = int(pl.get("placementFlags", "10"))
+    wzgledem_linii = []
+    if flagi & 1:
+        wzgledem_linii.append("na")
+    if flagi & 2:
+        wzgledem_linii.append("nad")
+    if flagi & 4:
+        wzgledem_linii.append("pod")
+    napis.update({
+        "rozmieszczenie": ROZMIESZCZENIE.get(pl.get("placement"), "na_punkcie"),
+        "wzgledem_linii": wzgledem_linii or ["na"],
+        "odleglosc": na_mm(pl.get("dist", "0"), pl.get("distUnits")),
+        "przesuniecie": [na_mm(pl.get("xOffset", "0"), pl.get("offsetUnits")),
+                         na_mm(pl.get("yOffset", "0"), pl.get("offsetUnits"))],
+        "cwiartka": int(pl.get("quadOffset", "4")),         # 0..8, 4 = napis wyśrodkowany na punkcie
+        "powtarzaj_co": na_mm(pl.get("repeatDistance", "0"), pl.get("repeatDistanceUnits")),
+        "punkt_na_powierzchni": pl.get("centroidInside") == "1",
+        "laczenie_linii": rd is not None and rd.get("mergeLines") == "1",
+        "zawsze": rd is not None and rd.get("displayAll") == "1",   # pokazuj, nawet gdy nachodzi na inne
+        "priorytet": int(pl.get("priority", "5"))})
+    napis["min_skala"], napis["max_skala"] = zakres_skal(korzen, rd, regula)
+    return napis
+
+
+def napisy_ze_stylu(korzen, pola):
+    """Wszystkie napisy zdefiniowane w stylu: jeden (labeling type="simple") albo kilka reguł (rule-based)."""
+    if korzen.get("labelsEnabled") != "1" or korzen.find("labeling") is None:
+        return []
+    labeling = korzen.find("labeling")
+    wynik = []
+    if labeling.get("type") == "rule-based":
+        for regula in labeling.iter("rule"):
+            if regula.get("active") == "0":
+                continue                                # reguła wyłączona w stylu (np. liczba mieszkańców)
+            settings = regula.find("settings")
+            if settings is None:
+                continue
+            napis = ustawienia_napisu(settings, korzen, pola, regula)
+            if napis is not None:
+                if regula.get("filter"):
+                    napis["filtr_reguly"] = wyrazenia.parsuj(popraw(regula.get("filter")), tlumacz_pole_napisu(pola))
+                wynik.append(napis)
+    else:
+        settings = labeling.find("settings")
+        if settings is not None:
+            napis = ustawienia_napisu(settings, korzen, pola)
+            if napis is not None:
+                wynik.append(napis)
+    return wynik
+
+
+def wlasny_napis(plik, korzen):
+    """Napis dla stylu, który we wtyczce ma napisy wyłączone (patrz WLASNE_NAPISY)."""
+    w = WLASNE_NAPISY[plik]
+    min_skala = float(korzen.get("minScale", "0")) if korzen.get("hasScaleBasedVisibilityFlag") == "1" else 0
+    return {"tresc": wyrazenia.parsuj(w["tresc"], tlumacz_pole_napisu({})),
+            "czcionka": "Arial", "rozmiar": w["rozmiar"], "pogrubienie": w["pogrubienie"], "kursywa": False,
+            "kolor": "#000000", "wielkie_litery": False,
+            "obwodka": {"kolor": "#ffffff", "grubosc": 0.3}, "tlo": None,
+            "rozmieszczenie": "wokol_punktu", "wzgledem_linii": ["na"], "odleglosc": 0.0,
+            "przesuniecie": [0.0, 0.0], "cwiartka": 4, "powtarzaj_co": 0.0, "punkt_na_powierzchni": False,
+            "laczenie_linii": False, "zawsze": True, "priorytet": 9,
+            "min_skala": min_skala or None, "max_skala": None, "wlasny": True}
+
+
+def przetworz_napisy(pozycja, numer):
+    """Jedna warstwa napisów wtyczki (z layer_specs.py) -> lista napisów do znaki.json."""
+    plik = pozycja["style"]
+    sciezka = os.path.join(FOLDER_ZNAKOW, plik)
+    if not os.path.exists(sciezka):
+        print("  brak pliku stylu napisów (pomijam):", plik)
+        return []
+    korzen = ET.parse(sciezka).getroot()
+    pola = {}
+    for pole in korzen.findall("expressionfields/field"):
+        pola[pole.get("name")] = pole.get("expression").strip().strip('"').strip()
+    try:
+        napisy = napisy_ze_stylu(korzen, pola)
+        if len(napisy) == 0 and plik in WLASNE_NAPISY:
+            napisy = [wlasny_napis(plik, korzen)]
+        filtr = None
+        if pozycja.get("xml_filter_without_current"):
+            filtr = filtr_bez_null(wyrazenia.parsuj(popraw(pozycja["xml_filter_without_current"]),
+                                                    tlumacz_pole_napisu(pola)))
+    except wyrazenia.BladWyrazenia as blad:
+        zapamietaj_brak(f"napisy {plik}: {blad}")
+        return []
+    if len(napisy) == 0 and pozycja["target"] == "labels":
+        zapamietaj_brak(f"napisy wyłączone w stylu wtyczki: {plik}")
+    for napis in napisy:
+        napis["klasa"] = pozycja["source"].replace("OT_", "")
+        napis["styl"] = plik
+        napis["filtr"] = filtr
+        napis["kolejnosc"] = numer
+    return napisy
+
+
 def main():
     warstwy_wtyczki = wczytaj_liste_warstw()
     print("Warstw mapy we wtyczce:", len(warstwy_wtyczki))
     wynik = {"opis": "Znaki umowne BDOT10k zbliżone do mapy topograficznej 1:10 000, odczytane ze stylów QML "
                      "wtyczki GUGiK BDOT10k_GML_SHP 2.1.1 (licencja GPL-3.0) skryptem qml_na_json.py. "
-                     "Wielkości w milimetrach mapy w skali 1:10 000. Warstwy od spodu do wierzchu.",
+                     "Wielkości w milimetrach mapy w skali 1:10 000. Warstwy od spodu do wierzchu. "
+                     "Napisy: treść i filtry to drzewa wyrażeń QGIS (opis w wyrazenia.py).",
              "skala_odniesienia": SKALA_ODNIESIENIA,
              "warstwy": [],
+             "napisy": [],
              "svg": symbole_svg}
     znakow = 0
     for pozycja in warstwy_wtyczki:
@@ -662,9 +902,29 @@ def main():
         if styl is not None:
             wynik["warstwy"].append(styl)
             znakow += len(styl["znaki"])
+    # napisy: najpierw z warstw napisów wtyczki (kolejność wtyczki = od najważniejszych),
+    # potem napisy wpisane w style warstw mapy (np. litery na przewodach rurowych)
+    numer = 0
+    for pozycja in wczytaj_liste_warstw("labels"):
+        wynik["napisy"].extend(przetworz_napisy(pozycja, numer))
+        numer += 1
+    for pozycja in warstwy_wtyczki:
+        sciezka = os.path.join(FOLDER_ZNAKOW, pozycja["style"])
+        if not os.path.exists(sciezka):
+            continue
+        korzen = ET.parse(sciezka).getroot()
+        if korzen.get("labelsEnabled") == "1" and korzen.find("labeling") is not None:
+            for napis in przetworz_napisy(pozycja, numer):
+                wynik["napisy"].append(napis)
+            numer += 1
     with open(PLIK_WYNIKOWY, "w", encoding="utf-8") as plik:
         json.dump(wynik, plik, ensure_ascii=False, indent=1)
-    print(f"Zapisano {PLIK_WYNIKOWY}: {len(wynik['warstwy'])} warstw, {znakow} znaków, {len(symbole_svg)} symboli SVG")
+    print(f"Zapisano {PLIK_WYNIKOWY}: {len(wynik['warstwy'])} warstw, {znakow} znaków, {len(symbole_svg)} symboli SVG, "
+          f"{len(wynik['napisy'])} rodzajów napisów")
+    if len(poprawki_uzyte) > 0:
+        print("Poprawki wartości w stylach napisów (dane 2021 mają inne wartości niż style):")
+        for opis in sorted(poprawki_uzyte):
+            print(f"  {poprawki_uzyte[opis]:4} × {opis}")
     print("Czego nie zamieniamy (zostaje uproszczone):")
     for opis in sorted(nieobslugiwane):
         print(f"  {nieobslugiwane[opis]:4} × {opis}")
